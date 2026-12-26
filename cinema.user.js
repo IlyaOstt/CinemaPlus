@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Улучшение сайта для фильмов
 // @namespace    local.cinema.layout
-// @version      0.8.0
+// @version      0.9.0
 // @homepageURL  https://github.com/IlyaOstt/CinemaPlus
 // @updateURL    https://raw.githubusercontent.com/IlyaOstt/CinemaPlus/main/cinema.user.js
 // @downloadURL  https://raw.githubusercontent.com/IlyaOstt/CinemaPlus/main/cinema.user.js
@@ -156,6 +156,68 @@
     if(!/^\/watch\/?$/.test(location.pathname))return;
     if(!/^\d{1,15}$/.test(new URL(location.href).searchParams.get('id')||''))return;
     const removedThisPage=new Set();
+    const menuSelector='.kinobox__menuItem[data-iframe-url]';
+    const historyHash='#cinemaplus-history';
+    // Never persist an embed URL: it may contain short-lived access tokens.
+    function playerHost(src){
+      if(!src)return '';
+      try{
+        const url=new URL(src,document.baseURI);
+        return url.protocol==='https:' ? url.hostname : '';
+      }catch{return '';}
+    }
+    function menuItems(frame){
+      return [...(frame.closest('.kinobox')||document).querySelectorAll(menuSelector)];
+    }
+    function currentPlayer(frame){
+      if(!frame?.matches('iframe.kinobox__iframe'))return null;
+      const domain=playerHost(frame.src);
+      if(!domain)return null;
+      const items=menuItems(frame).filter(el=>playerHost(el.dataset.iframeUrl)===domain);
+      const item=items.find(el=>el.dataset.iframeUrl===frame.src) ||
+        items.find(el=>el.classList.contains('kinobox__menuItem--active')) ||
+        (items.length===1 ? items[0] : null);
+      const number=item?.dataset.number;
+      return {domain,number:/^\d{1,4}$/.test(number)?number:null};
+    }
+    function provider(domain){
+      return allplayOrigins.has('https://'+domain)?'allplay':domain;
+    }
+    let restoring=null;
+    function stopRestore(){
+      if(restoring)clearTimeout(restoring.timer);
+      restoring=null;
+    }
+    function beginRestore(){
+      stopRestore();
+      if(location.hash!==historyHash)return;
+      const player=getEntries().find(x=>String(x.id)===id())?.player;
+      if(!player?.domain)return;
+      restoring={key:id(),player,clicked:false,timer:setTimeout(stopRestore,10000)};
+      try{window.history.replaceState(window.history.state,'',location.pathname+location.search);}catch{}
+      tryRestore();
+    }
+    function tryRestore(){
+      const state=restoring;
+      if(!state)return;
+      if(state.key!==id())return stopRestore();
+      const frame=historyPlayer();
+      if(!frame?.matches('iframe.kinobox__iframe'))return;
+      const {domain,number}=state.player;
+      const items=menuItems(frame).filter(el=>provider(playerHost(el.dataset.iframeUrl))===provider(domain));
+      const target=items.find(el=>el.dataset.number===number) || (items.length===1?items[0]:null);
+      if(!target)return;
+      const current=currentPlayer(frame);
+      if(current && provider(current.domain)===provider(domain) &&
+         (items.length===1 || current.number===target.dataset.number))return stopRestore();
+      if(state.clicked)return;
+      state.clicked=true;
+      target.click();
+    }
+    document.addEventListener('click',e=>{
+      if(restoring && e.isTrusted && e.target.closest?.(menuSelector))stopRestore();
+    },true);
+    window.addEventListener('hashchange',beginRestore);
     const host=document.createElement('aside');
     host.id='wc-local-history-host';
     const shadow=host.attachShadow({mode:'closed'});
@@ -225,6 +287,8 @@
       let entry=getEntries().find(x=>String(x.id)===key);
       if(!entry){
         entry={id:key,title:document.title.trim().slice(0,200)||('Видео '+key),updated:Date.now(),seconds:0};
+        const player=currentPlayer(historyPlayer());
+        if(player)entry.player=player;
         GM_setValue(historyStore,[entry,...getEntries()].slice(0,60));
       }
       selectedCategory=category(entry);selectedManually=false;
@@ -290,13 +354,16 @@
       if(!records.length){const empty=document.createElement('div');empty.className='empty';empty.textContent=all.length?'В этом разделе пока пусто.':'Начни смотреть видео — оно появится здесь.';rows.append(empty);return;}
       for(const entry of records) {
         const a=document.createElement('a');a.href=hostOrigin+'/watch?id='+entry.id;
+        if(entry.player?.domain)a.hash=historyHash;
         if(String(entry.id)===id())a.className='current';
         const name=document.createElement('span');name.className='name';name.textContent=entry.title;
         const details=document.createElement('span');details.className='details';
         const episode=[entry.season?'Сезон '+entry.season:'',entry.episode?'серия '+entry.episode:''].filter(Boolean).join(', ');
         const progress=clock(entry.seconds)+(entry.duration?' / '+clock(entry.duration):'');
         const date=new Date(entry.updated).toLocaleDateString('ru-RU',{day:'numeric',month:'short'});
-        details.textContent=[episode,progress,date].filter(Boolean).join(' · ');
+        const playerLabel=entry.player?.number?'Плеер '+entry.player.number:entry.player?.domain;
+        details.textContent=[episode,playerLabel,progress,date].filter(Boolean).join(' · ');
+        if(entry.player?.domain)details.title=entry.player.domain;
         a.append(name,details);
         if(Number.isFinite(entry.duration)&&entry.duration>0) {
           const rail=document.createElement('div'),fill=document.createElement('div');rail.className='rail';fill.className='fill';
@@ -324,7 +391,9 @@
         controls.append(type,watched);row.append(a,remove,controls);rows.append(row);
       }
     }
-    function record(data) {
+    function record(data,frame) {
+      // Ignore autoplay from the default iframe while Kinobox is switching.
+      if(restoring)return;
       const key=id();
       if(removedThisPage.has(key) || !/^\d{1,15}$/.test(key) ||
          !Number.isFinite(data.seconds)||data.seconds<0||data.seconds>1000000)return;
@@ -338,6 +407,8 @@
         season:validNumber(data.season)||previous?.season||null,episode:validNumber(data.episode)||previous?.episode||null,
         seconds,duration:d,updated:Date.now(),atEnd:data.ended===true
       };
+      const player=currentPlayer(frame);
+      if(player)entry.player=player;
       // Positive serial evidence survives a temporarily hidden/unmounted
       // menu. A film header can repair stale numeric metadata from v0.6.2.
       if(data.mediaKind==='series')entry.kindDetected='series';
@@ -362,6 +433,7 @@
     function historyPlayer(){return findPlayer();}
     let connection=null, serial=0;
     function connectPlayer(reload=false){
+      tryRestore();
       const frame=historyPlayer();
       const src=frame?.tagName==='IFRAME'?frame.src:'';
       if(!reload && connection && connection.frame===frame && connection.src===src && connection.key===id())return;
@@ -396,8 +468,9 @@
       if(e.data?.type===connectMessage){requestReport();return;}
       if(e.data?.type===connectMessage+'-ready' && e.data.session===c.session){c.ready=true;return;}
       if(e.data?.type!==historyMessage || e.data.session!==c.session)return;
-      record(e.data);
+      record(e.data,c.frame);
     });
+    beginRestore();
     connectPlayer();
     let lastLocal=0;
     document.addEventListener('timeupdate', e=>{
@@ -947,7 +1020,7 @@
   });
   new MutationObserver(schedule).observe(document.body, {
     subtree: true, childList: true, attributes: true,
-    attributeFilter: ['class', 'style', 'hidden', 'src']
+    attributeFilter: ['class', 'style', 'hidden', 'src', 'data-iframe-url', 'data-number']
   });
   document.addEventListener('loadedmetadata', schedule, true);
   document.addEventListener('load', schedule, true);
